@@ -142,3 +142,91 @@ jobs:
           path: template-dev.log
           if-no-files-found: ignore
           retention-days: 7
+
+  # The Hydrogen example has its own Playwright suite (examples/hydrogen/e2e). Its sitemap and locale
+  # specs cover SEO-facing behaviour the template matrix above does not: sitemap caching and 429
+  # handling, and locale-prefixed cart, search, canonical links and navigation.
+  hydrogen-example:
+    name: Hydrogen example (sitemap, locales)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      npm_config_registry: https://registry.npmjs.org/
+      PLAYWRIGHT_BROWSER_CHANNEL: chrome
+      TURBO_TELEMETRY_DISABLED: "1"
+      # The locale spec reads the Hydrogen preview store, whose private Storefront API token is in
+      # the ejson secrets. Pull requests from forks get no secrets, so they run the sitemap spec only.
+      HAS_EJSON_PRIVATE_KEY: ${{ secrets.EJSON_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version-file: package.json
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Same check as the templates job: upgrade the runner's Chrome when it is older than the
+      # minimum patched version.
+      - name: Ensure Chrome is patched
+        env:
+          MIN_CHROME_VERSION: 156.0.8078.73
+        run: |
+          chrome_version() { google-chrome --version | grep -oE '[0-9]+(\.[0-9]+){3}'; }
+          is_patched() { [ "$(printf '%s\n' "$MIN_CHROME_VERSION" "$1" | sort -V | head -n1)" = "$MIN_CHROME_VERSION" ]; }
+
+          version="$(chrome_version || true)"
+          if ! is_patched "$version"; then
+            echo "Google Chrome $version is older than $MIN_CHROME_VERSION, upgrading"
+            pnpm --filter hydrogen exec playwright install --force chrome
+            version="$(chrome_version)"
+          fi
+
+          if ! is_patched "$version"; then
+            echo "::error::Google Chrome $version is older than $MIN_CHROME_VERSION"
+            exit 1
+          fi
+          echo "Google Chrome $version"
+
+      - name: Build packages
+        run: pnpm run build:pkgs
+
+      # Mocked Storefront API (MSW), so it needs no secrets.
+      - name: Run sitemap E2E
+        timeout-minutes: 8
+        run: pnpm --filter hydrogen exec playwright test --project=skeleton e2e/specs/skeleton/sitemap.spec.ts
+
+      - name: Hydrate E2E env secrets
+        if: env.HAS_EJSON_PRIVATE_KEY == 'true'
+        run: |
+          go install github.com/Shopify/ejson/cmd/ejson@v1.6.2
+          PATH="$(go env GOPATH)/bin:$PATH" node examples/hydrogen/hydrate-e2e-env-secrets.ts
+        env:
+          EJSON_PRIVATE_KEY: ${{ secrets.EJSON_PRIVATE_KEY }}
+
+      - name: Run locales E2E
+        if: env.HAS_EJSON_PRIVATE_KEY == 'true'
+        timeout-minutes: 8
+        run: pnpm --filter hydrogen exec playwright test --project=skeleton e2e/specs/skeleton/locales.spec.ts
+        env:
+          HYDROGEN_E2E_ENVS_DIR: .tmp/e2e-envs
+          HYDROGEN_E2E_SECRETS_FILE: .tmp/e2e-secrets.json
+
+      - name: Skip locales E2E
+        if: env.HAS_EJSON_PRIVATE_KEY != 'true'
+        run: echo "::notice::Skipped locales.spec.ts because EJSON_PRIVATE_KEY is not available to this run"
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: storefront-e2e-report-hydrogen-example
+          path: examples/hydrogen/playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7
